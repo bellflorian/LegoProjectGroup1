@@ -1,4 +1,5 @@
 #!/usr/bin/env pybricks-micropython
+import json
 from pybricks.hubs import EV3Brick
 from pybricks.ev3devices import Motor, ColorSensor, InfraredSensor
 from pybricks.nxtdevices import LightSensor
@@ -73,6 +74,14 @@ LOOP_DELAY_MS = 10
 # STATE
 # =========================================================
 
+IR_SENSOR_ENABLED = True
+# Enables/disables the front infrared stop logic completely.
+
+BLACK_DETECTION_COUNT = 5
+# How many consecutive black measurements are required before black handling starts.
+
+CONFIG_FILE = "config.json"
+
 time_since_last_correction_ms = 999999
 
 # =========================================================
@@ -93,6 +102,8 @@ CONFIG_ITEMS = [
     ("LEFT_BLACK_THRESHOLD", "int", 1, 0, 100),
     ("RIGHT_BLACK_THRESHOLD", "int", 1, 0, 100),
     ("IR_EDGE_THRESHOLD", "int", 1, 0, 100),
+    ("IR_SENSOR_ENABLED", "bool", 1, 0, 1),
+    ("BLACK_DETECTION_COUNT", "int", 1, 1, 20),
     ("SHARP_CURVE_WINDOW_MS", "int", 10, 0, 5000),
     ("DETECTION_COOLDOWN_MS", "int", 10, 0, 5000),
     ("LOOP_DELAY_MS", "int", 1, 1, 1000),
@@ -101,6 +112,49 @@ CONFIG_ITEMS = [
 # =========================================================
 # HELPERS
 # =========================================================
+
+def get_config_dict():
+    data = {}
+
+    for name, _, _, _, _ in CONFIG_ITEMS:
+        data[name] = globals()[name]
+
+    return data
+
+def save_config():
+    with open(CONFIG_FILE, "w") as config_file:
+        json.dump(get_config_dict(), config_file)
+
+def apply_config_value(name, value_type, value):
+    if value_type == "float":
+        globals()[name] = round(float(value), 2)
+    elif value_type == "bool":
+        globals()[name] = bool(value)
+    else:
+        globals()[name] = int(value)
+
+def load_config():
+    try:
+        with open(CONFIG_FILE, "r") as config_file:
+            config = json.load(config_file)
+    except (OSError, ValueError):
+        save_config()
+        return
+
+    for name, value_type, _, min_value, max_value in CONFIG_ITEMS:
+        if name not in config:
+            continue
+
+        value = config[name]
+
+        if value_type == "bool":
+            globals()[name] = bool(value)
+            continue
+
+        value = max(min_value, min(max_value, value))
+        apply_config_value(name, value_type, value)
+
+    save_config()
 
 def scale(value):
     return int(value * BASE_SPEED_SCALE)
@@ -115,6 +169,8 @@ def any_button_pressed():
     return len(ev3.buttons.pressed()) > 0
 
 def edge_detected():
+    if not IR_SENSOR_ENABLED:
+        return False
     return front_sensor.distance() > IR_EDGE_THRESHOLD
 
 def stop_requested():
@@ -134,13 +190,15 @@ def wait_release():
 
 def adjust(name, value_type, step, min_value, max_value, direction):
     value = globals()[name]
-    value += step * direction
-    value = max(min_value, min(max_value, value))
 
-    if value_type == "float":
-        globals()[name] = round(value, 2)
+    if value_type == "bool":
+        globals()[name] = not value
     else:
-        globals()[name] = int(value)
+        value += step * direction
+        value = max(min_value, min(max_value, value))
+        apply_config_value(name, value_type, value)
+
+    save_config()
 
 def sharp_curve():
     return time_since_last_correction_ms < SHARP_CURVE_WINDOW_MS
@@ -372,6 +430,9 @@ def drive():
     global time_since_last_correction_ms
     time_since_last_correction_ms = 999999
 
+    left_black_count = 0
+    right_black_count = 0
+
     draw_angry_face()
 
     while True:
@@ -388,13 +449,27 @@ def drive():
             return
 
         if right_black():
+            right_black_count += 1
+        else:
+            right_black_count = 0
+
+        if left_black():
+            left_black_count += 1
+        else:
+            left_black_count = 0
+
+        if right_black_count >= BLACK_DETECTION_COUNT:
             stop_robot()
+            right_black_count = 0
+            left_black_count = 0
             if not handle_right_line():
                 wait_release()
                 return
 
-        elif left_black():
+        elif left_black_count >= BLACK_DETECTION_COUNT:
             stop_robot()
+            left_black_count = 0
+            right_black_count = 0
             if not handle_left_line():
                 wait_release()
                 return
@@ -405,6 +480,8 @@ def drive():
 # =========================================================
 # MAIN LOOP
 # =========================================================
+
+load_config()
 
 while True:
     action = main_menu()
