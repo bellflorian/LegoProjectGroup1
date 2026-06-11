@@ -64,7 +64,7 @@ CROSSOVER_BOOST_STEPS = 6
 RECENT_HIT_STEPS = 20
 # How long a previous sensor hit is remembered for crossover detection.
 
-MISSED_CURVE_RECOVERY_ENABLED = True
+MISSED_CURVE_RECOVERY_ENABLED = False
 # Enables a reverse recovery if the opposite sensor triggers too soon after the first one.
 
 MISSED_CURVE_WINDOW_MS = 1000
