@@ -27,7 +27,7 @@ BASE_SPEED_SCALE = 1.00
 FORWARD_SPEED = 280
 # Reliable straight speed for cruising between the two black borders.
 
-LEFT_BLACK_THRESHOLD = 40
+LEFT_BLACK_THRESHOLD = 35
 RIGHT_BLACK_THRESHOLD = 25
 # Thresholds kept from the earlier calibration.
 
@@ -51,6 +51,33 @@ TURN_BOOST_INNER_SPEED = -260
 
 TURN_BOOST_STEPS = 4
 # How long the stronger initial turn boost stays active.
+
+CROSSOVER_BOOST_OUTER_SPEED = 420
+# Even stronger outer wheel speed if the opposite sensor triggers shortly after the last turn.
+
+CROSSOVER_BOOST_INNER_SPEED = -320
+# Even stronger reverse inner wheel speed for steep crossover situations.
+
+CROSSOVER_BOOST_STEPS = 6
+# Longer boost for the case where the robot suddenly hits the opposite border.
+
+RECENT_HIT_STEPS = 20
+# How long a previous sensor hit is remembered for crossover detection.
+
+MISSED_CURVE_RECOVERY_ENABLED = True
+# Enables a reverse recovery if the opposite sensor triggers too soon after the first one.
+
+MISSED_CURVE_WINDOW_MS = 1000
+# Fixed time window for detecting that the robot likely missed the curve.
+
+REVERSE_CURVE_OUTER_SPEED = -260
+# Reverse speed for the outer wheel during missed-curve recovery.
+
+REVERSE_CURVE_INNER_SPEED = 160
+# Forward speed for the inner wheel during missed-curve recovery.
+
+REVERSE_CURVE_STEPS = 9
+# How long the missed-curve reverse turn runs.
 
 EXIT_OUTER_SPEED = 280
 # Outer wheel speed for the short follow-through arc after the border is cleared.
@@ -89,6 +116,11 @@ CONFIG_ITEMS = [
     ("TURN_BOOST_OUTER_SPEED", "int", 10, 50, 800),
     ("TURN_BOOST_INNER_SPEED", "int", 10, -500, 200),
     ("TURN_BOOST_STEPS", "int", 1, 0, 20),
+    ("CROSSOVER_BOOST_OUTER_SPEED", "int", 10, 50, 900),
+    ("CROSSOVER_BOOST_INNER_SPEED", "int", 10, -600, 200),
+    ("CROSSOVER_BOOST_STEPS", "int", 1, 0, 30),
+    ("RECENT_HIT_STEPS", "int", 1, 1, 100),
+    ("MISSED_CURVE_RECOVERY_ENABLED", "bool", 1, 0, 1),
     ("EXIT_OUTER_SPEED", "int", 10, 50, 700),
     ("EXIT_INNER_SPEED", "int", 10, -100, 400),
     ("EXIT_STEPS", "int", 1, 0, 30),
@@ -115,6 +147,8 @@ def save_config():
 def apply_config_value(name, value_type, value):
     if value_type == "float":
         globals()[name] = round(float(value), 2)
+    elif value_type == "bool":
+        globals()[name] = bool(value)
     else:
         globals()[name] = int(value)
 
@@ -131,6 +165,9 @@ def load_config():
             continue
 
         value = config[name]
+        if value_type == "bool":
+            globals()[name] = bool(value)
+            continue
         value = max(min_value, min(max_value, value))
         apply_config_value(name, value_type, value)
 
@@ -155,6 +192,10 @@ def wait_release():
 
 def adjust(name, value_type, step, min_value, max_value, direction):
     value = globals()[name]
+    if value_type == "bool":
+        globals()[name] = not value
+        save_config()
+        return
     value += step * direction
     value = max(min_value, min(max_value, value))
     apply_config_value(name, value_type, value)
@@ -177,6 +218,10 @@ def start_turn_away_from_right():
     return "TURN_LEFT"
 
 def turn_speeds(mode):
+    if mode == "CROSSOVER_RIGHT":
+        return CROSSOVER_BOOST_OUTER_SPEED, CROSSOVER_BOOST_INNER_SPEED
+    if mode == "CROSSOVER_LEFT":
+        return CROSSOVER_BOOST_INNER_SPEED, CROSSOVER_BOOST_OUTER_SPEED
     if mode == "BOOST_RIGHT":
         return TURN_BOOST_OUTER_SPEED, TURN_BOOST_INNER_SPEED
     if mode == "BOOST_LEFT":
@@ -189,6 +234,11 @@ def exit_speeds(mode):
     if mode == "EXIT_RIGHT":
         return EXIT_OUTER_SPEED, EXIT_INNER_SPEED
     return EXIT_INNER_SPEED, EXIT_OUTER_SPEED
+
+def reverse_curve_speeds(mode):
+    if mode == "REVERSE_RIGHT":
+        return REVERSE_CURVE_OUTER_SPEED, REVERSE_CURVE_INNER_SPEED
+    return REVERSE_CURVE_INNER_SPEED, REVERSE_CURVE_OUTER_SPEED
 
 # =========================================================
 # DISPLAY
@@ -312,9 +362,16 @@ def config_menu():
 def drive():
     mode = "CRUISE"
     exit_steps_left = 0
+    reverse_steps_left = 0
     turn_boost_steps_left = 0
+    boost_mode = "NORMAL"
     clear_count = 0
     opposite_count = 0
+    last_hit_side = 0
+    recent_hit_steps_left = 0
+    first_hit_side = 0
+    missed_curve_window_steps = max(1, MISSED_CURVE_WINDOW_MS // LOOP_DELAY_MS)
+    first_hit_steps_left = 0
 
     draw_angry_face()
 
@@ -324,18 +381,72 @@ def drive():
             wait_release()
             return
 
+        if recent_hit_steps_left > 0:
+            recent_hit_steps_left -= 1
+        if first_hit_steps_left > 0:
+            first_hit_steps_left -= 1
+        else:
+            first_hit_side = 0
+
         left_on_black = left_black()
         right_on_black = right_black()
+
+        if MISSED_CURVE_RECOVERY_ENABLED and first_hit_steps_left > 0:
+            if first_hit_side == -1 and right_on_black:
+                mode = "REVERSE_RIGHT"
+                reverse_steps_left = REVERSE_CURVE_STEPS
+                first_hit_side = 0
+                first_hit_steps_left = 0
+                clear_count = 0
+                opposite_count = 0
+            elif first_hit_side == 1 and left_on_black:
+                mode = "REVERSE_LEFT"
+                reverse_steps_left = REVERSE_CURVE_STEPS
+                first_hit_side = 0
+                first_hit_steps_left = 0
+                clear_count = 0
+                opposite_count = 0
+
+        if mode == "REVERSE_RIGHT" or mode == "REVERSE_LEFT":
+            left_speed, right_speed = reverse_curve_speeds(mode)
+            set_drive(left_speed, right_speed)
+            reverse_steps_left -= 1
+
+            if reverse_steps_left <= 0:
+                mode = "CRUISE"
+                first_hit_side = 0
+                first_hit_steps_left = 0
+
+            wait(LOOP_DELAY_MS)
+            continue
 
         if mode == "CRUISE":
             if left_on_black and not right_on_black:
                 mode = start_turn_away_from_left()
-                turn_boost_steps_left = TURN_BOOST_STEPS
+                if last_hit_side == 1 and recent_hit_steps_left > 0:
+                    boost_mode = "CROSSOVER_RIGHT"
+                    turn_boost_steps_left = CROSSOVER_BOOST_STEPS
+                else:
+                    boost_mode = "BOOST_RIGHT"
+                    turn_boost_steps_left = TURN_BOOST_STEPS
+                last_hit_side = -1
+                recent_hit_steps_left = RECENT_HIT_STEPS
+                first_hit_side = -1
+                first_hit_steps_left = missed_curve_window_steps
                 clear_count = 0
                 opposite_count = 0
             elif right_on_black and not left_on_black:
                 mode = start_turn_away_from_right()
-                turn_boost_steps_left = TURN_BOOST_STEPS
+                if last_hit_side == -1 and recent_hit_steps_left > 0:
+                    boost_mode = "CROSSOVER_LEFT"
+                    turn_boost_steps_left = CROSSOVER_BOOST_STEPS
+                else:
+                    boost_mode = "BOOST_LEFT"
+                    turn_boost_steps_left = TURN_BOOST_STEPS
+                last_hit_side = 1
+                recent_hit_steps_left = RECENT_HIT_STEPS
+                first_hit_side = 1
+                first_hit_steps_left = missed_curve_window_steps
                 clear_count = 0
                 opposite_count = 0
             elif left_on_black and right_on_black:
@@ -360,7 +471,10 @@ def drive():
 
             if opposite_count >= OPPOSITE_CONFIRM_COUNT:
                 mode = "TURN_LEFT"
-                turn_boost_steps_left = TURN_BOOST_STEPS
+                boost_mode = "CROSSOVER_LEFT"
+                turn_boost_steps_left = CROSSOVER_BOOST_STEPS
+                last_hit_side = 1
+                recent_hit_steps_left = RECENT_HIT_STEPS
                 clear_count = 0
                 opposite_count = 0
             elif clear_count >= CLEAR_CONFIRM_COUNT:
@@ -368,7 +482,7 @@ def drive():
                 exit_steps_left = EXIT_STEPS
 
             if turn_boost_steps_left > 0:
-                left_speed, right_speed = turn_speeds("BOOST_RIGHT")
+                left_speed, right_speed = turn_speeds(boost_mode)
                 turn_boost_steps_left -= 1
             else:
                 left_speed, right_speed = turn_speeds("TURN_RIGHT")
@@ -389,7 +503,10 @@ def drive():
 
             if opposite_count >= OPPOSITE_CONFIRM_COUNT:
                 mode = "TURN_RIGHT"
-                turn_boost_steps_left = TURN_BOOST_STEPS
+                boost_mode = "CROSSOVER_RIGHT"
+                turn_boost_steps_left = CROSSOVER_BOOST_STEPS
+                last_hit_side = -1
+                recent_hit_steps_left = RECENT_HIT_STEPS
                 clear_count = 0
                 opposite_count = 0
             elif clear_count >= CLEAR_CONFIRM_COUNT:
@@ -397,7 +514,7 @@ def drive():
                 exit_steps_left = EXIT_STEPS
 
             if turn_boost_steps_left > 0:
-                left_speed, right_speed = turn_speeds("BOOST_LEFT")
+                left_speed, right_speed = turn_speeds(boost_mode)
                 turn_boost_steps_left -= 1
             else:
                 left_speed, right_speed = turn_speeds("TURN_LEFT")
@@ -412,7 +529,10 @@ def drive():
 
             if left_on_black:
                 mode = "TURN_RIGHT"
+                boost_mode = "BOOST_RIGHT"
                 turn_boost_steps_left = TURN_BOOST_STEPS
+                last_hit_side = -1
+                recent_hit_steps_left = RECENT_HIT_STEPS
                 clear_count = 0
                 opposite_count = 0
             elif exit_steps_left <= 0:
@@ -428,7 +548,10 @@ def drive():
 
             if right_on_black:
                 mode = "TURN_LEFT"
+                boost_mode = "BOOST_LEFT"
                 turn_boost_steps_left = TURN_BOOST_STEPS
+                last_hit_side = 1
+                recent_hit_steps_left = RECENT_HIT_STEPS
                 clear_count = 0
                 opposite_count = 0
             elif exit_steps_left <= 0:
